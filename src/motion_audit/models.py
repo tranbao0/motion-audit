@@ -115,7 +115,7 @@ class AuditConfig:
     critic: str = "none"  # "none" | "vertex"
     critic_model: str = "gemini-4-neon"
     triage_model: str = "gemini-helium"
-    critic_project: str = "gen-lang-client-0200233382"
+    critic_project: str = ""
     critic_location: str = "global"
     critic_max_windows: int = 6
     critic_include_heatmap: bool = False

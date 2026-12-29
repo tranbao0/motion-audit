@@ -88,8 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ana.add_argument(
         "--critic-project",
-        default="gen-lang-client-0200233382",
-        help="GCP project ID for Vertex AI critic",
+        default="",
+        help="GCP project ID for Vertex AI critic (default: GOOGLE_CLOUD_PROJECT or ADC)",
     )
     ana.add_argument(
         "--critic-location",
@@ -125,7 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fs.add_argument("--critic", choices=["none", "vertex"], default="none", help="Optional blind VLM readout")
     fs.add_argument("--critic-model", default="gemini-4-neon", help="Vertex AI model (default: gemini-4-neon)")
-    fs.add_argument("--critic-project", default="gen-lang-client-0200233382", help="GCP project ID")
+    fs.add_argument(
+        "--critic-project",
+        default="",
+        help="GCP project ID (default: GOOGLE_CLOUD_PROJECT or ADC)",
+    )
     fs.add_argument("--critic-location", default="global", help="Vertex AI location (default: global)")
 
     ev = sub.add_parser(

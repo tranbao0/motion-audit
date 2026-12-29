@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -161,9 +162,10 @@ def run_critic(
 
     from google import genai
 
+    project_id = resolve_critic_project(config.critic_project)
     client = genai.Client(
         vertexai=True,
-        project=config.critic_project,
+        project=project_id,
         location=config.critic_location,
     )
 
@@ -217,17 +219,40 @@ def run_critic(
     return notes
 
 
+def resolve_critic_project(project: str = "") -> str:
+    """Resolve GCP project ID from explicit argument, environment, or ADC."""
+    if project and project.strip():
+        return project.strip()
+    env_proj = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("VERTEX_PROJECT")
+    if env_proj and env_proj.strip():
+        return env_proj.strip()
+    try:
+        import google.auth
+
+        _, adc_proj = google.auth.default()
+        if adc_proj:
+            return str(adc_proj)
+    except Exception:
+        pass
+    raise ValueError(
+        "Vertex AI GCP project ID not configured. Pass --critic-project, "
+        "set GOOGLE_CLOUD_PROJECT, or configure gcloud Application Default Credentials."
+    )
+
+
 def run_flow_summary_critic(
     sheet_png: Path,
     summary_data: dict[str, Any],
     model_name: str = "gemini-4-neon",
-    project: str = "gen-lang-client-0200233382",
+    project: str = "",
     location: str = "global",
 ) -> dict[str, Any]:
     """Run a single blind Vertex AI pass over a paired Raw + HSV flow summary contact sheet."""
     validate_critic_model(model_name)
     from google import genai
     from google.genai import types
+
+    project_id = resolve_critic_project(project)
 
     schema: dict[str, Any] = {
         "type": "OBJECT",
@@ -271,7 +296,7 @@ def run_flow_summary_critic(
         f"Slot metadata:\n{json.dumps(summary_data.get('samples', []), indent=2)}"
     )
 
-    client = genai.Client(vertexai=True, project=project, location=location)
+    client = genai.Client(vertexai=True, project=project_id, location=location)
     resp = client.models.generate_content(
         model=model_name,
         contents=[
