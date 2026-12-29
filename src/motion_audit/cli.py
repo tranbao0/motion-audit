@@ -50,6 +50,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="fast",
         help="OpenCV DIS optical flow preset (default: fast)",
     )
+    ana.add_argument(
+        "--flow-viz",
+        choices=["magnitude", "hsv"],
+        default="magnitude",
+        help="Optical flow heatmap style: magnitude+arrows or HSV direction wheel (default: magnitude)",
+    )
     ana.add_argument("--no-chroma", action="store_true", help="Disable subsampled U/V chroma differencing")
     ana.add_argument("--no-spotlight", action="store_true", help="Disable ROI dimming spotlight on contact grids")
     ana.add_argument("--no-slowmo", action="store_true", help="Skip 0.25x slow-motion MP4 clip generation")
@@ -112,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.top_k,
             max_per_class=args.max_per_class,
             dis_preset=args.dis_preset,
+            flow_viz=args.flow_viz,
             enable_chroma=not args.no_chroma,
             spotlight=not args.no_spotlight,
             render_slowmo=not args.no_slowmo,

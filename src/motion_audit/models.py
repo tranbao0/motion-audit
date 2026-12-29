@@ -107,6 +107,7 @@ class AuditConfig:
     top_k: int = 10
     max_per_class: int = 4
     dis_preset: str = "fast"  # "ultrafast" | "fast" | "medium"
+    flow_viz: str = "magnitude"  # "magnitude" | "hsv"
     enable_chroma: bool = True
     spotlight: bool = True
     render_slowmo: bool = True

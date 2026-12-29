@@ -68,10 +68,10 @@ def analyze_video(
 
     # Stage 1: Native-FPS temporal signal extraction + anomaly detection + Pass B refinement
     signals = extract_signals(vpath, cfg)
-    hard_cuts, windows = detect_anomalies(vpath, signals, cfg)
+    hard_cuts, windows, detect_notes = detect_anomalies(vpath, signals, cfg)
 
     out_path = Path(out_dir).resolve() if out_dir is not None else None
-    notes: list[str] = []
+    notes: list[str] = list(detect_notes)
 
     # Stage 2: Motion-annotated visual evidence generation
     if out_path is not None:

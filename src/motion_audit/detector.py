@@ -171,13 +171,19 @@ def _detect_freezes(
     signals: SignalSeries,
     shots: list[tuple[int, int]],
     cut_suppress: np.ndarray,
-) -> tuple[list[AnomalyWindow], np.ndarray]:
-    """Detect duplicate-pixel freezes inside active motion AND container PTS timestamp gaps."""
+) -> tuple[list[AnomalyWindow], np.ndarray, list[str]]:
+    """Detect duplicate-pixel freezes inside active motion AND container PTS timestamp gaps.
+
+    Automatically detects and suppresses regular periodic frame-rate-conversion cadences
+    (e.g., 24-in-30 pulldown with a 1-frame duplicate every 5 frames, or 15-in-30 every 2 frames)
+    while still catching irregular freezes and multi-frame hitches.
+    """
     n = signals.meta.frame_count
     frozen_mask = np.zeros(n, dtype=bool)
     windows: list[AnomalyWindow] = []
+    notes: list[str] = []
     if n < 5:
-        return windows, frozen_mask
+        return windows, frozen_mask, notes
 
     # 1. Container PTS timestamp gaps (VFR frame drops)
     gap_thresh = max(signals.median_dt_ms * 1.75, signals.median_dt_ms + 15.0)
@@ -263,6 +269,7 @@ def _detect_freezes(
                     cand[t - s0] = True
 
         # Group contiguous duplicate transitions into freeze runs
+        raw_runs: list[tuple[int, int, int]] = []
         idx = 0
         while idx < cand.size:
             if not cand[idx]:
@@ -271,9 +278,29 @@ def _detect_freezes(
             j = idx
             while j < cand.size and cand[j]:
                 j += 1
-            start_t = s0 + idx
-            end_t = s0 + j - 1
-            run_len = j - idx
+            raw_runs.append((s0 + idx, s0 + j - 1, j - idx))
+            idx = j
+
+        # Detect regular periodic single-frame duplicate cadence (24-in-30, 15-in-30, 3:2 pulldown)
+        single_starts = [st for st, _, rlen in raw_runs if rlen == 1]
+        is_periodic_cadence = False
+        if len(single_starts) >= 3:
+            gaps = np.diff(single_starts)
+            med_gap = float(np.median(gaps))
+            if 2.0 <= med_gap <= 6.5:
+                regular_frac = float((np.abs(gaps - med_gap) <= 1.0).mean())
+                if regular_frac >= 0.65:
+                    is_periodic_cadence = True
+                    notes.append(
+                        f"Suppressed {len(single_starts)} periodic single-frame cadence duplicates "
+                        f"(median period {med_gap:.1f} frames, shot F{s0}-F{s1 - 1})"
+                    )
+
+        for start_t, end_t, run_len in raw_runs:
+            if is_periodic_cadence and run_len == 1:
+                frozen_mask[max(s0, start_t - 1) : min(s1, end_t + 2)] = True
+                continue
+
             dur_ms = float(signals.pts_ms[end_t] - signals.pts_ms[max(s0, start_t - 1)])
 
             # Skip long intentional pauses (> 2.5s)
@@ -306,9 +333,8 @@ def _detect_freezes(
                         },
                     )
                 )
-            idx = j
 
-    return windows, frozen_mask
+    return windows, frozen_mask, notes
 
 
 def _detect_camera_jitter(
@@ -390,8 +416,8 @@ def _detect_camera_jitter(
             peak_rev = float(rev[peak_i])
             peak_z = float(z[peak_i])
 
-            # Require either >= 2 jitter frames in burst OR a strong oscillating kick
-            if len(cl) < 2 and not (peak_dev >= 3.2 and peak_rev >= 2.2):
+            # Require a true multi-frame jitter / stutter burst (>= 2 oscillating frames)
+            if len(cl) < 2:
                 continue
 
             g_start = s0 + lo_i
@@ -447,24 +473,26 @@ def _detect_aba_anomalies(
         return windows, aba_explained
 
     # Compute motion-compensated + full-res combined A-B-A score per tile.
-    # Full-res tile_aba_raw_mean preserves 1 px alternating-phase Z-fighting (since full-res diff
-    # runs before tile pooling), while gating raw_max by raw_mean prevents single-pixel foliage
-    # or bridge-plank aliasing spikes from triggering false alarms.
+    # Motion-compensated A-B-A suppresses smooth panning/rotating/sliding edges, while
+    # strong localized full-res raw_mean preserves 1 px alternating-phase Z-fighting
+    # (which downscaling blurs out).
     mc_comb = 0.65 * signals.tile_aba_mc_mean + 0.35 * signals.tile_aba_mc_p95
-    raw_support = np.clip(signals.tile_aba_raw_mean / 5.0, 0.0, 1.0)
+    raw_support = np.clip((signals.tile_aba_raw_mean - 6.0) / 10.0, 0.0, 1.0)
     raw_comb = 0.75 * signals.tile_aba_raw_mean + 0.25 * raw_support * np.minimum(signals.tile_aba_raw_max, 90.0)
 
-    # Spatial excess of raw A-B-A over the frame's own median tile (isolates localized 1px seams
-    # even during camera pans/dollies while ignoring uniform scrolling background texture)
+    # Localized Nyquist 1 px override: only allow uncompensated raw A-B-A to override low
+    # motion-compensated A-B-A when a tile has strong area-wide raw reversal (>= 18.0)
+    # and high contrast (>= 80.0), preventing thin rotating/sliding strokes from leaking through.
     frame_raw_med = np.median(raw_comb, axis=(1, 2), keepdims=True)
-    raw_excess = np.maximum(0.0, raw_comb - 2.0 * frame_raw_med - 10.0)
+    raw_nyquist = np.where(
+        (signals.tile_aba_raw_mean >= 18.0) & (signals.tile_aba_raw_max >= 80.0),
+        np.maximum(0.0, raw_comb - 2.0 * frame_raw_med - 10.0),
+        0.0,
+    )
 
-    # Use raw directly on static tiles; on moving scenes (including 3D forward dolly/zoom where
-    # center translation cam_speed ~ 0 but mean_flow is high), rely on motion-compensated A-B-A
-    # plus strong localized full-res excess.
     scene_moving = (signals.cam_speed[:, None, None] >= 0.75) | (signals.mean_flow[:, None, None] >= 0.90)
     tile_moving = scene_moving | (signals.tile_res_flow >= 0.85)
-    aba_grid = np.where(tile_moving, np.maximum(mc_comb, 0.75 * raw_excess), np.maximum(mc_comb, raw_comb))
+    aba_grid = np.where(tile_moving, np.maximum(mc_comb, 0.85 * raw_nyquist), np.maximum(mc_comb, raw_comb))
     if ignore_tiles.any():
         aba_grid[:, ignore_tiles] = 0.0
 
@@ -474,18 +502,29 @@ def _detect_aba_anomalies(
             continue
         seg_grid = aba_grid[s0:s1]
         peak_series = seg_grid.max(axis=(1, 2))
+        mc_peak_series = mc_comb[s0:s1].max(axis=(1, 2))
         valid = (~cut_suppress[s0:s1]) & (~frozen_mask[s0:s1]) & (~jitter_mask[s0:s1])
         valid[0] = False
         valid[-1] = False
         if int(valid.sum()) < 3:
             continue
 
-        z_vals = _robust_z(peak_series[valid], floor=1.4)
+        # Anti-self-masking baseline: use lower-tail (25th percentile) + capped scale so
+        # clips with prolonged Z-fighting (>25% of frames) do not mask themselves out via MAD.
+        v_peaks = peak_series[valid]
+        med_peak = float(np.median(v_peaks))
+        p25_peak = float(np.percentile(v_peaks, 25))
+        mad_peak = float(np.median(np.abs(v_peaks - med_peak)))
+        base_level = min(med_peak, p25_peak + 1.5)
+        scale_level = max(min(1.4826 * mad_peak, 4.0), 1.4)
         z = np.zeros(seg_len, dtype=np.float32)
-        z[valid] = z_vals
+        z[valid] = ((peak_series[valid] - base_level) / scale_level).astype(np.float32)
 
-        med_peak = float(np.median(peak_series[valid]))
-        flagged = valid & (z >= 4.8) & (peak_series >= max(8.5, med_peak + 6.5))
+        # Trigger via robust relative spike OR strong absolute motion-compensated reversal
+        flagged = valid & (
+            ((z >= 4.8) & (peak_series >= max(9.5, base_level + 7.5)))
+            | (mc_peak_series >= 18.0)
+        )
         f_indices = np.where(flagged)[0]
         if f_indices.size == 0:
             continue
@@ -541,13 +580,24 @@ def _detect_aba_anomalies(
             raw_peak_max = float(signals.tile_aba_raw_max[g_peak][union_mask].max())
             mc_peak_mean = float(signals.tile_aba_mc_mean[g_peak][union_mask].max())
 
+            # Consecutive-frame pixel-level overlap check for multi-frame flicker:
+            # Real Z-fighting/flicker reverses the SAME pixels across consecutive frames,
+            # whereas sliding crisp text or a moving diagonal sheen shifts every frame (~0 overlap).
             if is_multiframe:
+                ov_vals = [
+                    float(signals.tile_aba_pixel_overlap[s0 + fi][cm].max())
+                    for fi, cm, _, _ in cl[1:]
+                ]
+                max_px_ov = max(ov_vals) if ov_vals else 0.0
+                if max_px_ov < 0.22 and mc_peak_mean < 18.0:
+                    continue
                 dclass = DefectClass.FLICKER_ZFIGHT
                 summary = (
                     f"Localized A-B-A flicker / Z-fighting across {span} frames "
-                    f"(peak reversal {peak_score:.1f}, full-res max {raw_peak_max:.0f})"
+                    f"(peak reversal {peak_score:.1f}, pixel overlap {max_px_ov:.2f})"
                 )
             else:
+                max_px_ov = 0.0
                 dclass = DefectClass.UI_POP
                 summary = (
                     f"1-frame localized pop-in / flash impulse "
@@ -743,7 +793,10 @@ def _detect_stuck_overlays(
     """Detect persistent opaque or translucent screen-space overlays over a moving scene."""
     n = signals.meta.frame_count
     windows: list[AnomalyWindow] = []
-    if n < 18:
+    eff_fps = max(10.0, min(120.0, signals.meta.analyzed_fps))
+    min_sustained = max(7, int(round(0.25 * eff_fps)))
+    est_lag = max(8, int(round(0.40 * eff_fps)))
+    if n < min_sustained + est_lag:
         return windows
 
     persist = signals.tile_overlay_persist.copy()
@@ -767,19 +820,20 @@ def _detect_stuck_overlays(
             & (frame_hit_count <= int(0.55 * total_tiles))
             & (signals.cam_speed[s0:s1] >= 0.75)
         )[0]
-        if active_frames.size < 8:
+        if active_frames.size < min_sustained:
             continue
 
-        # Cluster into sustained spans (gap <= 6 frames)
+        # Cluster into sustained spans (gap <= ~0.2s)
+        max_gap = max(5, int(round(0.20 * eff_fps)))
         clusters: list[list[int]] = []
         for fi in active_frames:
-            if not clusters or fi - clusters[-1][-1] > 6:
+            if not clusters or fi - clusters[-1][-1] > max_gap:
                 clusters.append([int(fi)])
             else:
                 clusters[-1].append(int(fi))
 
         for cl in clusters:
-            if len(cl) < 8:
+            if len(cl) < min_sustained:
                 continue
             lo_f = s0 + cl[0]
             hi_f = s0 + cl[-1]
@@ -824,8 +878,8 @@ def _detect_stuck_overlays(
                         y2=float(cy1 + ys.max() + 1) / ah,
                     ).clamp()
 
-            # EMA lags onset by ~10 frames; extend start slightly back toward actual onset
-            est_start = max(s0, lo_f - 10)
+            # EMA lags onset by ~est_lag frames; extend start slightly back toward actual onset
+            est_start = max(s0, lo_f - est_lag)
             peak_f = lo_f + int(np.argmax(persist[lo_f : hi_f + 1, strong_tiles].mean(axis=1)))
             dur_ms = float(signals.pts_ms[hi_f] - signals.pts_ms[est_start])
             span_ratio = float(hi_f - est_start + 1) / max(1.0, float(s1 - s0))
@@ -1008,35 +1062,51 @@ def _refine_windows_pass_b(
 
 
 def _rank_and_deduplicate(windows: list[AnomalyWindow], config: AuditConfig) -> list[AnomalyWindow]:
-    """Deduplicate overlapping windows of the same class, apply per-class quotas, and rank top-K."""
+    """Deduplicate overlapping windows, guarantee class diversity first, then fill top-K."""
     if not windows:
         return []
 
     ordered = sorted(windows, key=lambda w: (w.severity * w.confidence, w.severity), reverse=True)
-    selected: list[AnomalyWindow] = []
-    class_counts: dict[DefectClass, int] = {}
-
+    # First deduplicate overlapping same-class detections
+    deduped: list[AnomalyWindow] = []
     for w in ordered:
-        if len(selected) >= config.top_k:
-            break
-        if class_counts.get(w.defect_class, 0) >= config.max_per_class:
-            continue
-
-        # Suppress temporal+spatial duplicates
         dup = False
-        for s in selected:
+        for s in deduped:
             t_overlap = min(w.end_frame, s.end_frame) - max(w.start_frame, s.start_frame)
             if t_overlap >= -2:
                 if w.defect_class == s.defect_class and (w.roi.iou(s.roi) >= 0.25 or w.roi.overlap_min(s.roi) >= 0.5):
                     dup = True
                     break
-        if dup:
-            continue
+        if not dup:
+            deduped.append(w)
 
+    # Round-robin diversity pass: pick the strongest window of EACH distinct defect class first
+    # so one repetitive class (e.g., 4 freezes) never starves out another class (e.g., Z-fighting).
+    selected: list[AnomalyWindow] = []
+    used_ids: set[int] = set()
+    class_counts: dict[DefectClass, int] = {}
+
+    for idx, w in enumerate(deduped):
+        if len(selected) >= config.top_k:
+            break
+        if w.defect_class not in class_counts:
+            selected.append(w)
+            used_ids.add(idx)
+            class_counts[w.defect_class] = 1
+
+    # Fill remaining top-K slots in strict score order respecting max_per_class
+    for idx, w in enumerate(deduped):
+        if len(selected) >= config.top_k:
+            break
+        if idx in used_ids:
+            continue
+        if class_counts.get(w.defect_class, 0) >= config.max_per_class:
+            continue
         selected.append(w)
         class_counts[w.defect_class] = class_counts.get(w.defect_class, 0) + 1
 
-    # Assign clean deterministic IDs ordered by rank (W01, W02, ...)
+    # Sort final selection by severity*confidence descending and assign W01..WK
+    selected.sort(key=lambda w: (w.severity * w.confidence, w.severity), reverse=True)
     for idx, w in enumerate(selected, start=1):
         w.window_id = f"W{idx:02d}"
     return selected
@@ -1046,12 +1116,12 @@ def detect_anomalies(
     video_path: str | Path,
     signals: SignalSeries,
     config: AuditConfig,
-) -> tuple[list[HardCut], list[AnomalyWindow]]:
+) -> tuple[list[HardCut], list[AnomalyWindow], list[str]]:
     """Run full Stage 1b detection, clustering, Pass B refinement, and top-K ranking."""
     hard_cuts, shots, cut_suppress = detect_hard_cuts(signals)
     ignore_tiles = _build_ignore_tile_mask(signals.tile_rows, signals.tile_cols, config.ignore_boxes)
 
-    freeze_wins, frozen_mask = _detect_freezes(signals, shots, cut_suppress)
+    freeze_wins, frozen_mask, freeze_notes = _detect_freezes(signals, shots, cut_suppress)
     jitter_wins, jitter_mask = _detect_camera_jitter(signals, shots, cut_suppress, frozen_mask)
     aba_wins, aba_explained = _detect_aba_anomalies(
         signals, shots, cut_suppress, frozen_mask, jitter_mask, ignore_tiles
@@ -1064,4 +1134,4 @@ def detect_anomalies(
     all_wins = freeze_wins + jitter_wins + aba_wins + snap_pop_wins + overlay_wins
     ranked = _rank_and_deduplicate(all_wins, config)
     refined = _refine_windows_pass_b(video_path, signals, ranked, config)
-    return hard_cuts, refined
+    return hard_cuts, refined, freeze_notes

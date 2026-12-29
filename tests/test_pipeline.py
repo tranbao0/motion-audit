@@ -13,7 +13,10 @@ from motion_audit.models import AuditConfig, DefectClass
 from motion_audit.pipeline import analyze_video
 from tests.synthetic import (
     generate_1px_zfight_clip,
+    generate_24_in_30_telecine_clip,
     generate_hard_cut_control,
+    generate_prolonged_zfighting_clip,
+    generate_solid_backdrop_turntable,
     generate_synthetic_suite,
 )
 
@@ -65,3 +68,25 @@ def test_critic_model_guard_blocks_carbon_and_argon() -> None:
         validate_critic_model("gemini-4-carbon")
     with pytest.raises(ValueError):
         validate_critic_model("gemini-argon-preview")
+
+
+def test_periodic_24_in_30_telecine_suppressed(tmp_path: Path) -> None:
+    clip = generate_24_in_30_telecine_clip(tmp_path / "telecine.mp4")
+    report = analyze_video(clip, out_dir=None, config=AuditConfig(render_slowmo=False))
+    freezes = [w for w in report.windows if w.defect_class == DefectClass.FREEZE_DROP]
+    assert len(freezes) == 0, f"Periodic 24-in-30 cadence caused false freeze_drop: {freezes}"
+    assert any("periodic" in n.lower() for n in report.notes)
+
+
+def test_turntable_solid_background_zero_false_positives(tmp_path: Path) -> None:
+    clip = generate_solid_backdrop_turntable(tmp_path / "turntable.mp4")
+    report = analyze_video(clip, out_dir=None, config=AuditConfig(render_slowmo=False))
+    assert len(report.windows) == 0, f"Solid-backdrop turntable emitted false alarms: {report.windows}"
+
+
+def test_prolonged_zfighting_no_self_masking(tmp_path: Path) -> None:
+    clip, expected_roi = generate_prolonged_zfighting_clip(tmp_path / "prolonged_zfight.mp4")
+    report = analyze_video(clip, out_dir=None, config=AuditConfig(render_slowmo=False))
+    hits = [w for w in report.windows if w.defect_class == DefectClass.FLICKER_ZFIGHT]
+    assert hits, f"Prolonged Z-fighting masked itself out! Got: {report.windows}"
+    assert max(hits[0].roi.iou(expected_roi), hits[0].roi.overlap_min(expected_roi)) >= 0.45

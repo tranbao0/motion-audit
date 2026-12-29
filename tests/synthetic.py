@@ -65,7 +65,7 @@ def _draw_moving_actor(frame: np.ndarray, cx: float, cy: float, radius: int = 26
     cv2.ellipse(frame, (ix, iy + radius // 4), (radius // 2, max(4, radius // 5)), 0, 0, 180, (42, 34, 30), 2, lineType=cv2.LINE_AA)
 
 
-def _write_h264_mp4(frames_rgb: list[np.ndarray], out_path: Path, fps: int = 30) -> None:
+def _write_h264_mp4(frames_rgb: list[np.ndarray], out_path: Path, fps: int = 30, crf: int = 18) -> None:
     h, w = frames_rgb[0].shape[:2]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(out_path), mode="w") as container:
@@ -73,7 +73,7 @@ def _write_h264_mp4(frames_rgb: list[np.ndarray], out_path: Path, fps: int = 30)
         stream.codec_context.width = w
         stream.codec_context.height = h
         stream.codec_context.pix_fmt = "yuv420p"
-        stream.codec_context.options = {"crf": "18", "preset": "ultrafast"}
+        stream.codec_context.options = {"crf": str(crf), "preset": "ultrafast"}
         for idx, arr in enumerate(frames_rgb):
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             frame.pts = idx
@@ -314,6 +314,62 @@ def generate_1px_zfight_clip(out_path: Path, fps: int = 60) -> tuple[Path, Norma
         fr = _render_base_frame(world, w, h, 60.0 + 2.4 * t, 90.0, 120.0 + 2.0 * t, 240.0)
         if 42 <= t <= 46:
             fr[zy1:zy2, zx1:zx2] = stripe_a if (t % 2 == 0) else stripe_b
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_24_in_30_telecine_clip(out_path: Path) -> Path:
+    """Generate a smooth 24 FPS panning clip transcoded with 24-in-30 pulldown (1 dup every 5 frames)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=41)
+    src_frames = [
+        _render_base_frame(world, w, h, 40.0 + 3.5 * t, 80.0 + 0.8 * t, 140.0 + 2.5 * t, 200.0)
+        for t in range(72)
+    ]
+    pulldown: list[np.ndarray] = []
+    for i, fr in enumerate(src_frames):
+        pulldown.append(fr)
+        if (i + 1) % 4 == 0:
+            pulldown.append(fr.copy())  # 4 unique + 1 dup = 5 frames (24 -> 30 FPS)
+    _write_h264_mp4(pulldown, out_path, fps=30, crf=10)
+    return out_path
+
+
+def generate_solid_backdrop_turntable(out_path: Path, fps: int = 24) -> Path:
+    """Generate a clean textured object oscillating/orbiting on a flat solid studio background."""
+    w, h = 640, 360
+    frames: list[np.ndarray] = []
+    for t in range(96):
+        bg = np.full((h, w, 3), (128, 178, 224), dtype=np.uint8)
+        cx = w // 2
+        cy = h // 2
+        # Simulate smooth 3D turntable perspective shift of textured box center
+        shift = int(round(18.0 * np.sin(t * 0.10)))
+        cv2.rectangle(bg, (cx - 65, cy - 95), (cx + 65, cy + 95), (218, 194, 152), -1)
+        cv2.rectangle(bg, (cx - 65, cy - 95), (cx + 65, cy + 95), (60, 72, 95), 3)
+        cv2.circle(bg, (cx + shift, cy - 30), 28, (242, 236, 190), -1, lineType=cv2.LINE_AA)
+        cv2.circle(bg, (cx + shift, cy - 30), 28, (48, 56, 78), 2, lineType=cv2.LINE_AA)
+        cv2.rectangle(bg, (cx - 18 + shift, cy + 25), (cx + 18 + shift, cy + 80), (62, 108, 196), -1)
+        frames.append(bg)
+    _write_h264_mp4(frames, out_path, fps=fps)
+    return out_path
+
+
+def generate_prolonged_zfighting_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a clip where localized Z-fighting runs across 45% of all frames (anti-self-masking test)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=55)
+    zx1, zy1, zx2, zy2 = 240, 120, 360, 220
+    yy, xx = np.mgrid[0 : zy2 - zy1, 0 : zx2 - zx1]
+    stripes = ((xx + yy) // 4) % 2 == 0
+    pa = np.where(stripes[..., None], np.array([235, 55, 45], dtype=np.uint8), np.array([45, 220, 235], dtype=np.uint8))
+    pb = np.where(stripes[..., None], np.array([45, 220, 235], dtype=np.uint8), np.array([235, 55, 45], dtype=np.uint8))
+    frames: list[np.ndarray] = []
+    for t in range(100):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.6 * t, 70.0 + 0.6 * t, 100.0 + 1.8 * t, 260.0)
+        if 30 <= t <= 74:
+            fr[zy1:zy2, zx1:zx2] = pa if (t % 2 == 0) else pb
         frames.append(fr)
     _write_h264_mp4(frames, out_path, fps=fps)
     return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)

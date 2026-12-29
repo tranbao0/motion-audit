@@ -57,6 +57,7 @@ class SignalSeries:
     tile_aba_raw_max: np.ndarray  # full-res A-B-A reversal max per tile (catches 1 px Z-fighting)
     tile_aba_mc_mean: np.ndarray  # motion-compensated A-B-A reversal mean per tile
     tile_aba_mc_p95: np.ndarray  # motion-compensated A-B-A high-percentile per tile
+    tile_aba_pixel_overlap: np.ndarray  # consecutive-frame pixel-level A-B-A overlap [0, 1] per tile
     tile_cam_comp_err: np.ndarray  # camera-compensated |I_t - warp(I_{t-1}, G_t)| mean per tile
     tile_cam_comp_max: np.ndarray  # camera-compensated residual high-percentile per tile
     tile_res_flow: np.ndarray  # mean local residual flow ||V_t - G_t|| per tile
@@ -163,11 +164,33 @@ def _fit_camera_motion(
     h, w = flow.shape[:2]
     g_vals = grad_mag[sample_ys, sample_xs]
     mask = g_vals >= 5.0
-    if int(mask.sum()) < 16:
-        mask = np.ones_like(g_vals, dtype=bool)
+    textured_frac = float(mask.mean()) if g_vals.size else 0.0
+
+    # Check outer border ring texture separately so a centered 3D object rotating on a
+    # flat solid backdrop (turntable orbit / dark-space VFX) is never mistaken for global
+    # camera pan even when the object spans the center quadrants.
+    border_pts = (
+        (sample_xs < w * 0.20)
+        | (sample_xs > w * 0.80)
+        | (sample_ys < h * 0.18)
+        | (sample_ys > h * 0.82)
+    )
+    border_tex_frac = float((g_vals[border_pts] >= 5.0).mean()) if border_pts.any() else 0.0
+
+    identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    zero_flow = np.zeros((h, w, 2), dtype=np.float32)
+    if textured_frac < 0.18 or border_tex_frac < 0.09 or int(mask.sum()) < 24:
+        return identity, 0.0, 0.0, 0.0, 1.0, 0.0, zero_flow
 
     ys = sample_ys[mask]
     xs = sample_xs[mask]
+    q_tl = bool(((xs < w * 0.5) & (ys < h * 0.5)).any())
+    q_tr = bool(((xs >= w * 0.5) & (ys < h * 0.5)).any())
+    q_bl = bool(((xs < w * 0.5) & (ys >= h * 0.5)).any())
+    q_br = bool(((xs >= w * 0.5) & (ys >= h * 0.5)).any())
+    if (int(q_tl) + int(q_tr) + int(q_bl) + int(q_br)) < 3:
+        return identity, 0.0, 0.0, 0.0, 1.0, 0.0, zero_flow
+
     fx = flow[ys, xs, 0]
     fy = flow[ys, xs, 1]
 
@@ -189,14 +212,23 @@ def _fit_camera_motion(
             confidence=0.98,
         )
         if M_est is not None and inliers is not None:
-            inlier_ratio = float(inliers.mean())
-            if inlier_ratio >= 0.35:
-                M = M_est.astype(np.float32)
+            inl_mask = inliers.ravel().astype(bool)
+            inlier_ratio = float(inl_mask.mean())
+            if inlier_ratio >= 0.35 and int(inl_mask.sum()) >= 16:
+                # Verify RANSAC inliers themselves span at least 3 quadrants (background, not 1 object)
+                ixs = xs[inl_mask]
+                iys = ys[inl_mask]
+                iq = (
+                    int(((ixs < w * 0.5) & (iys < h * 0.5)).any())
+                    + int(((ixs >= w * 0.5) & (iys < h * 0.5)).any())
+                    + int(((ixs < w * 0.5) & (iys >= h * 0.5)).any())
+                    + int(((ixs >= w * 0.5) & (iys >= h * 0.5)).any())
+                )
+                if iq >= 3:
+                    M = M_est.astype(np.float32)
 
     if M is None:
-        M = np.array([[1.0, 0.0, med_vx], [0.0, 1.0, med_vy]], dtype=np.float32)
-        err = np.hypot(flow[ys, xs, 0] - med_vx, flow[ys, xs, 1] - med_vy)
-        inlier_ratio = float((err <= 1.5).mean()) if err.size else 0.0
+        return identity, 0.0, 0.0, 0.0, 1.0, 0.0, zero_flow
 
     # Evaluate global flow field G(x, y) = M @ [x, y, 1]^T - [x, y]^T
     a, b, tx = float(M[0, 0]), float(M[0, 1]), float(M[0, 2])
@@ -267,6 +299,7 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
     tile_aba_raw_max_l: list[np.ndarray] = []
     tile_aba_mc_mean_l: list[np.ndarray] = []
     tile_aba_mc_p95_l: list[np.ndarray] = []
+    tile_aba_pixel_overlap_l: list[np.ndarray] = []
     tile_cam_comp_err_l: list[np.ndarray] = []
     tile_cam_comp_max_l: list[np.ndarray] = []
     tile_res_flow_l: list[np.ndarray] = []
@@ -286,13 +319,18 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
     prev_flow_f: np.ndarray | None = None  # flow(t-2 -> t-1)
     prev_res_flow: np.ndarray | None = None
 
-    # Signed gradient EMA for translucent/opaque stuck overlay detection
+    # Signed gradient EMA for translucent/opaque stuck overlay detection (FPS-normalized)
+    eff_fps = min(meta.native_fps, config.max_fps) if config.max_fps else meta.native_fps
+    eff_fps = max(10.0, min(120.0, eff_fps))
     ema_gx = np.zeros((ah, aw), dtype=np.float32)
     ema_gy = np.zeros((ah, aw), dtype=np.float32)
     ema_gmag = np.zeros((ah, aw), dtype=np.float32)
     moving_streak = 0
     overlay_persist_map = np.zeros((ah, aw), dtype=np.float32)
-    ema_alpha = 0.09
+    warmup_frames = max(10, int(round(0.45 * eff_fps)))
+    # ~0.40s EMA time constant regardless of 15/24/30/60 FPS
+    ema_alpha = float(1.0 - np.exp(-1.0 / max(4.0, 0.40 * eff_fps)))
+    prev_aba_active_small: np.ndarray | None = None
 
     for curr in iter_decoded_frames(
         video_path,
@@ -310,6 +348,7 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
         tile_aba_raw_max_l.append(zeros_tile)
         tile_aba_mc_mean_l.append(zeros_tile)
         tile_aba_mc_p95_l.append(zeros_tile)
+        tile_aba_pixel_overlap_l.append(zeros_tile)
         skip_diff_l.append(0.0)
 
         if prev1 is None or prev1_small is None or prev1_hist is None:
@@ -442,7 +481,7 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
             ema_gmag = (1.0 - ema_alpha) * ema_gmag + ema_alpha * gmag_c
             moving_streak += 1
 
-            if moving_streak >= 14:
+            if moving_streak >= warmup_frames:
                 # Bias correction for zero-initialized EMA
                 norm = 1.0 - (1.0 - ema_alpha) ** moving_streak
                 egx = ema_gx / norm
@@ -559,6 +598,27 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
             tile_aba_mc_mean_l[mid_idx] = mc_mean
             tile_aba_mc_p95_l[mid_idx] = mc_p95
 
+            # Consecutive-frame pixel-level A-B-A mask overlap:
+            # Real Z-fighting / flicker reverses the SAME pixels across consecutive frames,
+            # whereas sliding crisp text / moving sheen shifts its reversal mask every frame.
+            aba_small_raw = cv2.resize(aba_full, (aw, ah), interpolation=cv2.INTER_AREA)
+            curr_aba_active = ((mc_aba >= 10.0) | (aba_small_raw >= 12.0)).astype(np.float32)
+            if prev_aba_active_small is not None:
+                # Warp previous reversal mask forward by prev_flow_f so flicker on moving surfaces still overlaps!
+                w_prev_aba = cv2.remap(
+                    prev_aba_active_small,
+                    map_prev_x,
+                    map_prev_y,
+                    cv2.INTER_NEAREST,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                same_px = np.maximum(curr_aba_active * prev_aba_active_small, curr_aba_active * w_prev_aba)
+                ov_num, _ = _pool_tiles_mean_p95(same_px, rows, cols)
+                ov_den, _ = _pool_tiles_mean_p95(curr_aba_active, rows, cols)
+                tile_aba_pixel_overlap_l[mid_idx] = (ov_num / np.maximum(ov_den, 1e-4)).astype(np.float32)
+            prev_aba_active_small = curr_aba_active
+
         # Advance ring buffer
         prev2 = prev1
         prev2_small = prev1_small
@@ -627,6 +687,7 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
         tile_aba_raw_max=np.stack(tile_aba_raw_max_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
         tile_aba_mc_mean=np.stack(tile_aba_mc_mean_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
         tile_aba_mc_p95=np.stack(tile_aba_mc_p95_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
+        tile_aba_pixel_overlap=np.stack(tile_aba_pixel_overlap_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
         tile_cam_comp_err=np.stack(tile_cam_comp_err_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
         tile_cam_comp_max=np.stack(tile_cam_comp_max_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),
         tile_res_flow=np.stack(tile_res_flow_l, axis=0) if n else np.zeros((0, rows, cols), dtype=np.float32),

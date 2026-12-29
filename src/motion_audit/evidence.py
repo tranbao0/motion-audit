@@ -343,6 +343,7 @@ def _render_heatmap_strip(
     full_w: int,
     full_h: int,
     out_path: Path,
+    config_flow_viz: str = "magnitude",
 ) -> None:
     """Render an aligned 2-row diagnostic strip: Row 1 = Amplified Diff (5x gain), Row 2 = DIS Optical Flow."""
     cx1, cy1, cx2, cy2 = crop_rect
@@ -384,6 +385,7 @@ def _render_heatmap_strip(
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
     dis.setUseSpatialPropagation(True)
     is_global = window.defect_class in (DefectClass.FREEZE_DROP, DefectClass.CAMERA_JITTER)
+    flow_viz = config_flow_viz if config_flow_viz in ("magnitude", "hsv") else "magnitude"
 
     # Pre-crop and resize the sampled frames (plus preceding frame for tile #1 diff/flow)
     crops_rgb: list[np.ndarray | None] = []
@@ -460,14 +462,22 @@ def _render_heatmap_strip(
         draw.text((tx + 6, y_diff + 5), f"#{i + 1} {tag1} ({ts_val:.0f} ms)", fill=TEXT_PRIMARY, font=font_gutter)
         canvas.paste(Image.fromarray(blend_diff), (tx, y_diff + gutter_h))
 
-        # Row 2: Dense DIS Optical Flow magnitude + arrows
-        mag = np.hypot(flow[..., 0], flow[..., 1])
-        # Fixed 12 px/frame full-scale for consistent visual comparison across tiles
-        mag_u8 = np.clip((mag / 12.0) * 255.0, 0.0, 255.0).astype(np.uint8)
-        fheat_bgr = cv2.applyColorMap(mag_u8, cv2.COLORMAP_INFERNO)
-        fheat_rgb = cv2.cvtColor(fheat_bgr, cv2.COLOR_BGR2RGB)
-        flow_vis = (base_gray * 0.35 + fheat_rgb * 0.65).astype(np.uint8)
-        flow_vis = _draw_flow_arrows(flow_vis, flow, step=26)
+        # Row 2: Dense DIS Optical Flow (magnitude+arrows or HSV direction wheel)
+        mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1], angleInDegrees=True)
+        if flow_viz == "hsv":
+            hsv = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+            hsv[..., 0] = (ang / 2.0).astype(np.uint8)
+            hsv[..., 1] = 255
+            scale_ref = max(float(np.percentile(mag, 98)), 2.0)
+            hsv[..., 2] = np.clip((mag / scale_ref) * 255.0, 0.0, 255.0).astype(np.uint8)
+            flow_vis = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        else:
+            # Fixed 12 px/frame full-scale for consistent visual comparison across tiles
+            mag_u8 = np.clip((mag / 12.0) * 255.0, 0.0, 255.0).astype(np.uint8)
+            fheat_bgr = cv2.applyColorMap(mag_u8, cv2.COLORMAP_INFERNO)
+            fheat_rgb = cv2.cvtColor(fheat_bgr, cv2.COLOR_BGR2RGB)
+            flow_vis = (base_gray * 0.35 + fheat_rgb * 0.65).astype(np.uint8)
+            flow_vis = _draw_flow_arrows(flow_vis, flow, step=26)
         flow_vis = _apply_spotlight_and_roi(
             flow_vis, crop_rect, window.roi, full_w, full_h, draw_box=(not is_global), spotlight=False, is_peak=is_peak
         )
@@ -670,6 +680,7 @@ def generate_evidence(
             full_w,
             full_h,
             out_path=out_dir / heat_name,
+            config_flow_viz=config.flow_viz,
         )
 
         slow_ok = False

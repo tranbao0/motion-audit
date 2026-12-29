@@ -39,6 +39,7 @@ Key options:
 - `--max-fps FPS`: optional analysis FPS cap (default: native FPS)
 - `--analysis-width PX`: width for dense DIS optical flow (default `480`; lag-1/lag-2 diffs always run at full native resolution)
 - `--dis-preset {ultrafast,fast,medium}`: OpenCV DIS optical flow preset (default `fast`)
+- `--flow-viz {magnitude,hsv}`: optical flow heatmap style - magnitude+vectors or HSV direction wheel (default `magnitude`)
 - `--ignore-box x1,y1,x2,y2`: repeatable normalized ROI box to ignore (useful for permanent HUD elements)
 - `--no-slowmo`: skip 0.25x slow-motion `.mp4` clip generation
 - `--no-spotlight`: disable ROI darkening spotlight on contact grids
