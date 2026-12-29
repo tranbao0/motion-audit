@@ -62,6 +62,10 @@ def _assert_fault_detected(fault: PlantedFault, frame_tol: int = 3, min_roi_over
         f"Expected frame={fault.expected_frame} (+/-{frame_tol}), roi={fault.expected_roi.to_list()}. "
         f"Got: {[(w.start_frame, w.peak_frame, w.end_frame, w.roi.to_list()) for w in matching]}"
     )
+    assert len(report.windows) == 1, (
+        f"Case '{fault.case_name}' emitted unexpected extra false positive(s): "
+        + ", ".join(f"{w.defect_class}@F{w.peak_frame}(sev={w.severity:.2f})" for w in report.windows)
+    )
 
 
 def test_case1_freeze_drop(synthetic_suite: dict[str, PlantedFault]) -> None:

@@ -215,3 +215,83 @@ def run_critic(
         f"(total tokens: {total_in} in / {total_out} out)"
     )
     return notes
+
+
+def run_flow_summary_critic(
+    sheet_png: Path,
+    summary_data: dict[str, Any],
+    model_name: str = "gemini-4-neon",
+    project: str = "gen-lang-client-0200233382",
+    location: str = "global",
+) -> dict[str, Any]:
+    """Run a single blind Vertex AI pass over a paired Raw + HSV flow summary contact sheet."""
+    validate_critic_model(model_name)
+    from google import genai
+    from google.genai import types
+
+    schema: dict[str, Any] = {
+        "type": "OBJECT",
+        "properties": {
+            "summary": {"type": "STRING"},
+            "motion_only_elements": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+            },
+            "readable_text_in_flow": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+            },
+            "per_slot_notes": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "slot": {"type": "INTEGER"},
+                        "time_sec": {"type": "NUMBER"},
+                        "visible_in_raw": {"type": "STRING"},
+                        "visible_in_flow": {"type": "STRING"},
+                    },
+                    "required": ["slot", "time_sec", "visible_in_raw", "visible_in_flow"],
+                },
+            },
+        },
+        "required": ["summary", "motion_only_elements", "readable_text_in_flow", "per_slot_notes"],
+    }
+
+    prompt = (
+        "You are inspecting a paired chronological video contact sheet.\n"
+        "For each numbered slot (#1, #2, ...), the TOP tile is the raw RGB video frame and the BOTTOM tile "
+        "is the dense optical-flow map between consecutive frames (HSV color wheel: hue = motion direction, brightness = speed).\n"
+        "Your job:\n"
+        "1. Compare each raw RGB frame with its HSV optical-flow map.\n"
+        "2. Identify any silhouettes, objects, animals, people, or text that are invisible/hidden in raw static or noise "
+        "but clearly revealed in the HSV optical flow map.\n"
+        "3. Report any readable words/letters revealed in the optical flow in readable_text_in_flow.\n"
+        "4. Use concise plain English with '-' instead of em dashes.\n\n"
+        f"Slot metadata:\n{json.dumps(summary_data.get('samples', []), indent=2)}"
+    )
+
+    client = genai.Client(vertexai=True, project=project, location=location)
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=sheet_png.read_bytes(), mime_type="image/png"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            max_output_tokens=2048,
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+            response_mime_type="application/json",
+            response_schema=schema,
+        ),
+    )
+    raw = (resp.text or "").strip()
+    if not raw:
+        raise RuntimeError(f"Empty flow-summary critic response from {model_name}")
+    parsed = json.loads(raw)
+    usage = getattr(resp, "usage_metadata", None)
+    parsed["model"] = model_name
+    parsed["input_tokens"] = int(getattr(usage, "prompt_token_count", 0) or 0)
+    parsed["output_tokens"] = int(getattr(usage, "candidates_token_count", 0) or 0)
+    return parsed

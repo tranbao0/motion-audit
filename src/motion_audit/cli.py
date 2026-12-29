@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from motion_audit import __version__
+from motion_audit.benchmark import diff_corpus_reports, score_against_labels
+from motion_audit.critic import run_flow_summary_critic
+from motion_audit.evidence import render_flow_summary_sheet
 from motion_audit.models import AuditConfig, NormalizedBBox
 from motion_audit.pipeline import analyze_video
 
@@ -103,6 +107,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include diff/flow heatmap in initial VLM critic pass (default: only on escalation)",
     )
+
+    fs = sub.add_parser(
+        "flow-summary",
+        help="Render a paired Raw + HSV optical-flow contact sheet across the clip timeline.",
+    )
+    fs.add_argument("video", type=Path, help="Path to input video file")
+    fs.add_argument("--out", type=Path, default=None, help="Output directory (default: <stem>_flow)")
+    fs.add_argument("--samples", type=int, default=12, help="Number of evenly-spaced frame pairs (default: 12)")
+    fs.add_argument("--cols", type=int, default=6, help="Columns per row in contact sheet (default: 6)")
+    fs.add_argument("--analysis-width", type=int, default=480, help="Optical flow width in px (default: 480)")
+    fs.add_argument(
+        "--dis-preset",
+        choices=["ultrafast", "fast", "medium"],
+        default="medium",
+        help="OpenCV DIS optical flow preset (default: medium)",
+    )
+    fs.add_argument("--critic", choices=["none", "vertex"], default="none", help="Optional blind VLM readout")
+    fs.add_argument("--critic-model", default="gemini-4-neon", help="Vertex AI model (default: gemini-4-neon)")
+    fs.add_argument("--critic-project", default="gen-lang-client-0200233382", help="GCP project ID")
+    fs.add_argument("--critic-location", default="global", help="Vertex AI location (default: global)")
+
+    ev = sub.add_parser(
+        "eval",
+        help="Diff two corpus report directories or score reports against an external labels JSON file.",
+    )
+    ev.add_argument("--reports", type=Path, required=True, help="Report directory containing <clip>/report.json")
+    ev.add_argument("--before", type=Path, default=None, help="Optional baseline report directory for diffing")
+    ev.add_argument("--labels", type=Path, default=None, help="Optional external ground-truth labels JSON file")
+    ev.add_argument("--frame-tol", type=int, default=3, help="Frame tolerance for event matching (default: 3)")
     return parser
 
 
@@ -148,6 +181,45 @@ def main(argv: list[str] | None = None) -> int:
                 f"sev={w.severity:.1f} roi={w.roi.to_list()}{critic_tag}"
             )
         print(f"Report written to: {out_dir.resolve() / 'report.html'}")
+        return 0
+
+    if args.command == "flow-summary":
+        out_dir = args.out or Path(f"{args.video.stem}_flow")
+        data = render_flow_summary_sheet(
+            args.video,
+            out_dir=out_dir.resolve(),
+            samples=args.samples,
+            cols=args.cols,
+            analysis_width=args.analysis_width,
+            dis_preset=args.dis_preset,
+        )
+        if args.critic == "vertex":
+            data["critic"] = run_flow_summary_critic(
+                Path(str(data["sheet_png"])),
+                data,
+                model_name=args.critic_model,
+                project=args.critic_project,
+                location=args.critic_location,
+            )
+        json_path = out_dir.resolve() / "flow_summary.json"
+        json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        print(f"Flow summary written to: {data['sheet_png']}")
+        if "critic" in data:
+            c = data["critic"]
+            print(f"Critic ({c['model']}, {c['input_tokens']} in / {c['output_tokens']} out): {c['summary']}")
+            if c.get("readable_text_in_flow"):
+                print(f"Readable text in flow: {c['readable_text_in_flow']}")
+        return 0
+
+    if args.command == "eval":
+        out: dict[str, object] = {}
+        if args.before is not None:
+            out["diff"] = diff_corpus_reports(args.before.resolve(), args.reports.resolve(), frame_tol=args.frame_tol)
+        if args.labels is not None:
+            out["score"] = score_against_labels(args.reports.resolve(), args.labels.resolve(), frame_tol=args.frame_tol)
+        if not out:
+            parser.error("eval requires --before and/or --labels")
+        print(json.dumps(out, indent=2))
         return 0
 
     return 1

@@ -319,6 +319,90 @@ def generate_1px_zfight_clip(out_path: Path, fps: int = 60) -> tuple[Path, Norma
     return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
 
 
+def generate_0_255_zfight_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a clip with max-contrast 0/255 alternating Z-fighting (exposes int16 overflow)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=61)
+    zx1, zy1, zx2, zy2 = 250, 125, 350, 215
+    white = np.full((zy2 - zy1, zx2 - zx1, 3), 255, dtype=np.uint8)
+    black = np.zeros((zy2 - zy1, zx2 - zx1, 3), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(90):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 42 <= t <= 47:
+            fr[zy1:zy2, zx1:zx2] = white if (t % 2 == 0) else black
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_isoluminant_chroma_zfight_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a clip with constant-luma (~128) alternating red/cyan chroma flicker."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=67)
+    zx1, zy1, zx2, zy2 = 240, 120, 360, 220
+    # Matched BT.601 luma (~128): R=(255, 74, 74) -> Y~128; Cyan=(0, 182, 182) -> Y~128
+    col_a = np.full((zy2 - zy1, zx2 - zx1, 3), (250, 76, 76), dtype=np.uint8)
+    col_b = np.full((zy2 - zy1, zx2 - zx1, 3), (6, 180, 180), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(90):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 42 <= t <= 47:
+            fr[zy1:zy2, zx1:zx2] = col_a if (t % 2 == 0) else col_b
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_global_flash_clip(out_path: Path, fps: int = 30) -> Path:
+    """Generate a smooth panning clip with a single-frame global white flash at frame 45 (NOT a cut)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=73)
+    frames = [
+        _render_base_frame(world, w, h, 40.0 + 2.8 * t, 80.0 + 0.7 * t, 140.0 + 2.2 * t, 200.0)
+        for t in range(90)
+    ]
+    frames[45] = np.clip(frames[45].astype(np.int16) + 145, 0, 255).astype(np.uint8)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=14)
+    return out_path
+
+
+def generate_15_in_30_with_teleport(out_path: Path) -> tuple[Path, int]:
+    """Generate a 15-in-30 cadence clip (every frame duplicated) WITH a mid-motion object teleport."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=79)
+    frames: list[np.ndarray] = []
+    teleport_src_step = 22  # unique frame 22 -> output frame 44
+    for u in range(48):
+        cx, cy = 40.0 + 5.0 * u, 80.0 + 1.2 * u
+        ax, ay = 110.0 + 4.5 * u, 215.0
+        if u >= teleport_src_step:
+            ax += 155.0
+            ay -= 75.0
+        fr = _render_base_frame(world, w, h, cx, cy, ax, ay)
+        frames.append(fr)
+        frames.append(fr.copy())  # 15 FPS content in 30 FPS container
+    _write_h264_mp4(frames, out_path, fps=30, crf=10)
+    return out_path, teleport_src_step * 2
+
+
+def generate_hold2_flicker_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a hold-2 (AABB) flicker patch (documents #2 multi-timescale R&D target)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=83)
+    zx1, zy1, zx2, zy2 = 250, 125, 350, 215
+    pa = np.full((zy2 - zy1, zx2 - zx1, 3), (235, 55, 45), dtype=np.uint8)
+    pb = np.full((zy2 - zy1, zx2 - zx1, 3), (45, 220, 235), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(96):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 40 <= t <= 55:
+            fr[zy1:zy2, zx1:zx2] = pa if (((t - 40) // 2) % 2 == 0) else pb
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
 def generate_24_in_30_telecine_clip(out_path: Path) -> Path:
     """Generate a smooth 24 FPS panning clip transcoded with 24-in-30 pulldown (1 dup every 5 frames)."""
     w, h = 640, 360
@@ -372,4 +456,88 @@ def generate_prolonged_zfighting_clip(out_path: Path, fps: int = 30) -> tuple[Pa
             fr[zy1:zy2, zx1:zx2] = pa if (t % 2 == 0) else pb
         frames.append(fr)
     _write_h264_mp4(frames, out_path, fps=fps)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_0_255_zfight_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a clip with max-contrast 0/255 alternating Z-fighting (exposes int16 overflow)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=61)
+    zx1, zy1, zx2, zy2 = 250, 125, 350, 215
+    white = np.full((zy2 - zy1, zx2 - zx1, 3), 255, dtype=np.uint8)
+    black = np.zeros((zy2 - zy1, zx2 - zx1, 3), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(90):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 42 <= t <= 47:
+            fr[zy1:zy2, zx1:zx2] = white if (t % 2 == 0) else black
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_isoluminant_chroma_zfight_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a clip with constant-luma (~128) alternating red/cyan chroma flicker."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=67)
+    zx1, zy1, zx2, zy2 = 240, 120, 360, 220
+    # Matched BT.601 luma (~128): R=(255, 74, 74) -> Y~128; Cyan=(0, 182, 182) -> Y~128
+    col_a = np.full((zy2 - zy1, zx2 - zx1, 3), (250, 76, 76), dtype=np.uint8)
+    col_b = np.full((zy2 - zy1, zx2 - zx1, 3), (6, 180, 180), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(90):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 42 <= t <= 47:
+            fr[zy1:zy2, zx1:zx2] = col_a if (t % 2 == 0) else col_b
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
+    return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)
+
+
+def generate_global_flash_clip(out_path: Path, fps: int = 30) -> Path:
+    """Generate a smooth panning clip with a single-frame global white flash at frame 45 (NOT a cut)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=73)
+    frames = [
+        _render_base_frame(world, w, h, 40.0 + 2.8 * t, 80.0 + 0.7 * t, 140.0 + 2.2 * t, 200.0)
+        for t in range(90)
+    ]
+    frames[45] = np.clip(frames[45].astype(np.int16) + 145, 0, 255).astype(np.uint8)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=14)
+    return out_path
+
+
+def generate_15_in_30_with_teleport(out_path: Path) -> tuple[Path, int]:
+    """Generate a 15-in-30 cadence clip (every frame duplicated) WITH a mid-motion object teleport."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=79)
+    frames: list[np.ndarray] = []
+    teleport_src_step = 22  # unique frame 22 -> output frame 44
+    for u in range(48):
+        cx, cy = 40.0 + 5.0 * u, 80.0 + 1.2 * u
+        ax, ay = 110.0 + 4.5 * u, 215.0
+        if u >= teleport_src_step:
+            ax += 155.0
+            ay -= 75.0
+        fr = _render_base_frame(world, w, h, cx, cy, ax, ay)
+        frames.append(fr)
+        frames.append(fr.copy())  # 15 FPS content in 30 FPS container
+    _write_h264_mp4(frames, out_path, fps=30, crf=10)
+    return out_path, teleport_src_step * 2
+
+
+def generate_hold2_flicker_clip(out_path: Path, fps: int = 30) -> tuple[Path, NormalizedBBox]:
+    """Generate a hold-2 (AABB) flicker patch (documents #2 multi-timescale R&D target)."""
+    w, h = 640, 360
+    world = _make_textured_world(1280, 720, seed=83)
+    zx1, zy1, zx2, zy2 = 250, 125, 350, 215
+    pa = np.full((zy2 - zy1, zx2 - zx1, 3), (235, 55, 45), dtype=np.uint8)
+    pb = np.full((zy2 - zy1, zx2 - zx1, 3), (45, 220, 235), dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for t in range(96):
+        fr = _render_base_frame(world, w, h, 40.0 + 2.4 * t, 70.0 + 0.5 * t, 100.0 + 1.8 * t, 260.0)
+        if 40 <= t <= 55:
+            fr[zy1:zy2, zx1:zx2] = pa if (((t - 40) // 2) % 2 == 0) else pb
+        frames.append(fr)
+    _write_h264_mp4(frames, out_path, fps=fps, crf=12)
     return out_path, NormalizedBBox(zx1 / w, zy1 / h, zx2 / w, zy2 / h)

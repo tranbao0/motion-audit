@@ -375,9 +375,14 @@ def _render_heatmap_strip(
         fill=TEXT_PRIMARY,
         font=font_title,
     )
+    flow_subtitle = (
+        "Row 2: Dense DIS optical flow direction (HSV hue=angle, value=speed)"
+        if config_flow_viz == "hsv"
+        else "Row 2: Dense DIS optical flow magnitude + vectors"
+    )
     draw.text(
         (pad, 26),
-        "Row 1: Amplified temporal diff (5x fixed gain, turbo colormap)   |   Row 2: Dense DIS optical flow magnitude + vectors",
+        f"Row 1: Amplified temporal diff (5x fixed gain, turbo colormap)   |   {flow_subtitle}",
         fill=TEXT_MUTED,
         font=font_gutter,
     )
@@ -414,7 +419,12 @@ def _render_heatmap_strip(
     r1_top = header_h + pad
     r2_top = r1_top + row_label_h + gutter_h + tile_h + pad
     draw.text((pad, r1_top + 4), "ROW 1 - AMPLIFIED FRAME DIFF (5X GAIN)", fill=ACCENT_AMBER, font=font_row)
-    draw.text((pad, r2_top + 4), "ROW 2 - OPTICAL FLOW MAGNITUDE & VECTORS", fill=ACCENT_CYAN, font=font_row)
+    r2_label = (
+        "ROW 2 - OPTICAL FLOW DIRECTION (HSV HUE=ANGLE, VALUE=SPEED)"
+        if flow_viz == "hsv"
+        else "ROW 2 - OPTICAL FLOW MAGNITUDE & VECTORS"
+    )
+    draw.text((pad, r2_top + 4), r2_label, fill=ACCENT_CYAN, font=font_row)
 
     for i, fnum in enumerate(sampled_frames):
         tx = pad + i * (tile_w + pad)
@@ -611,18 +621,19 @@ def generate_evidence(
     full_w = signals.meta.width
     full_h = signals.meta.height
 
-    # Gather exact frame sets needed across all top-K windows so we decode once
+    # Gather ONLY the small set of frames needed for PNG strips/context/heatmaps (~7 per window)
+    # so 4K videos do not retain hundreds of slow-mo RGB frames in RAM simultaneously.
     sampled_by_win: dict[str, list[int]] = {}
     slowmo_by_win: dict[str, list[int]] = {}
-    all_needed: set[int] = set()
+    png_needed: set[int] = set()
 
     for w in windows:
         s_frames = select_evidence_frames(w, n, count=6)
         sampled_by_win[w.window_id] = s_frames
-        all_needed.update(s_frames)
+        png_needed.update(s_frames)
         if s_frames and s_frames[0] > 0:
-            all_needed.add(s_frames[0] - 1)
-        all_needed.add(w.peak_frame)
+            png_needed.add(s_frames[0] - 1)
+        png_needed.add(w.peak_frame)
 
         if config.render_slowmo:
             pad = 8
@@ -632,13 +643,11 @@ def generate_evidence(
                 center = w.peak_frame
                 lo = max(0, center - 24)
                 hi = min(n - 1, lo + 47)
-            c_frames = list(range(lo, hi + 1))
-            slowmo_by_win[w.window_id] = c_frames
-            all_needed.update(c_frames)
+            slowmo_by_win[w.window_id] = list(range(lo, hi + 1))
 
     rgb_map = extract_rgb_frames(
         video_path,
-        all_needed,
+        png_needed,
         max_fps=config.max_fps,
         pts_by_index=signals.pts,
     )
@@ -685,10 +694,18 @@ def generate_evidence(
 
         slow_ok = False
         if config.render_slowmo:
+            c_frames = slowmo_by_win.get(w.window_id, [])
+            # Stream-decode only this window's slow-mo frames and release immediately
+            slow_rgb = extract_rgb_frames(
+                video_path,
+                c_frames,
+                max_fps=config.max_fps,
+                pts_by_index=signals.pts,
+            )
             slow_ok = _render_slowmo_clip(
                 w,
-                slowmo_by_win.get(w.window_id, []),
-                rgb_map,
+                c_frames,
+                slow_rgb,
                 signals.pts_ms,
                 crop_rect,
                 full_w,
@@ -696,6 +713,7 @@ def generate_evidence(
                 native_fps=signals.meta.analyzed_fps,
                 out_path=out_dir / slow_name,
             )
+            slow_rgb.clear()
 
         w.artifacts = EvidenceArtifacts(
             strip_png=strip_name,
@@ -704,3 +722,168 @@ def generate_evidence(
             slowmo_mp4=slow_name if slow_ok else None,
             sampled_frames=s_frames,
         )
+
+
+def render_flow_summary_sheet(
+    video_path: str | Path,
+    out_dir: Path,
+    samples: int = 12,
+    cols: int = 6,
+    analysis_width: int = 480,
+    dis_preset: str = "medium",
+) -> dict[str, object]:
+    """Render a paired Raw + HSV optical-flow contact sheet across the full video timeline.
+
+    Surfaces smooth kinetic-motion layers and hidden motion-defined shapes/text that single
+    RGB frames and anomaly-only detectors do not expose.
+    """
+    from motion_audit.video import probe_video
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = probe_video(video_path)
+    total = meta.frame_count
+    if total <= 0:
+        # Count frames quickly if container header omitted nb_frames
+        import av
+
+        with av.open(str(video_path)) as c:
+            total = sum(1 for _ in c.decode(c.streams.video[0]))
+    if total < 2:
+        raise ValueError(f"Video has fewer than 2 frames: {video_path}")
+
+    n_samples = max(2, min(samples, total - 1))
+    # Avoid exact frame 0 and final frame; sample evenly across [2% .. 98%] of clip
+    lo = min(total - 2, max(0, int(round(total * 0.02))))
+    hi = max(lo + 1, min(total - 2, int(round(total * 0.98))))
+    starts = sorted({int(round(v)) for v in np.linspace(lo, hi, n_samples)})
+    needed = sorted({f for s in starts for f in (s, min(total - 1, s + 1))})
+
+    rgb_map = extract_rgb_frames(video_path, needed)
+    preset_map = {
+        "ultrafast": cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST,
+        "fast": cv2.DISOPTICAL_FLOW_PRESET_FAST,
+        "medium": cv2.DISOPTICAL_FLOW_PRESET_MEDIUM,
+    }
+    dis = cv2.DISOpticalFlow_create(preset_map.get(dis_preset.lower(), cv2.DISOPTICAL_FLOW_PRESET_MEDIUM))
+    dis.setUseSpatialPropagation(True)
+
+    full_w, full_h = meta.width, meta.height
+    fw = min(full_w, max(200, analysis_width))
+    fw = fw - (fw % 2)
+    fh = max(120, int(round(full_h * (fw / max(1, full_w)))))
+    fh = fh - (fh % 2)
+
+    cols = max(2, min(cols, len(starts)))
+    tile_w = 280
+    tile_h = max(140, int(round(tile_w * (full_h / max(1, full_w)))))
+    tile_h = min(tile_h, 460)
+    gutter_h = 24
+    header_h = 52
+    pad = 8
+
+    # Each grid row consists of a paired (Raw RGB row + HSV Flow row) for instant top/bottom comparison
+    pair_rows = (len(starts) + cols - 1) // cols
+    pair_block_h = 2 * (gutter_h + tile_h) + pad
+    canvas_w = pad + cols * (tile_w + pad)
+    canvas_h = header_h + pad + pair_rows * (pair_block_h + pad)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), BG_CANVAS)
+    draw = ImageDraw.Draw(canvas)
+
+    font_title = _load_font(15, bold=True)
+    font_sub = _load_font(12, bold=False)
+    font_gutter = _load_font(11, bold=True)
+
+    draw.rectangle([0, 0, canvas_w, header_h], fill=BG_PANEL)
+    draw.line([(0, header_h - 1), (canvas_w, header_h - 1)], fill=BORDER_HAIRLINE, width=1)
+    draw.text(
+        (pad, 8),
+        f"FLOW SUMMARY  |  {Path(video_path).name}  |  {full_w}x{full_h} @ {meta.native_fps:.2f} FPS ({total} frames)",
+        fill=TEXT_PRIMARY,
+        font=font_title,
+    )
+    draw.text(
+        (pad, 30),
+        "Top of each pair: Raw RGB frame   |   Bottom: Dense DIS optical flow (HSV hue=direction, brightness=speed)",
+        fill=TEXT_MUTED,
+        font=font_sub,
+    )
+
+    sample_stats: list[dict[str, object]] = []
+    for idx, f0 in enumerate(starts):
+        f1 = min(total - 1, f0 + 1)
+        im0 = rgb_map.get(f0)
+        im1 = rgb_map.get(f1)
+        if im0 is None or im1 is None:
+            continue
+
+        s0 = cv2.resize(im0, (fw, fh), interpolation=cv2.INTER_AREA)
+        s1 = cv2.resize(im1, (fw, fh), interpolation=cv2.INTER_AREA)
+        g0 = cv2.cvtColor(s0, cv2.COLOR_RGB2GRAY)
+        g1 = cv2.cvtColor(s1, cv2.COLOR_RGB2GRAY)
+        flow = dis.calc(g0, g1, None)
+        mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1], angleInDegrees=True)
+
+        # HSV direction wheel visualization
+        hsv = np.zeros((fh, fw, 3), dtype=np.uint8)
+        hsv[..., 0] = (ang / 2.0).astype(np.uint8)
+        hsv[..., 1] = 255
+        scale_ref = max(float(np.percentile(mag, 98)), 1.5)
+        hsv[..., 2] = np.clip((mag / scale_ref) * 255.0, 0.0, 255.0).astype(np.uint8)
+        flow_rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+
+        # Direction entropy across moving pixels (high entropy indicates multi-layer kinetic motion)
+        moving = mag >= max(0.5, 0.25 * float(np.median(mag)))
+        if int(moving.sum()) >= 32:
+            hist, _ = np.histogram(ang[moving], bins=12, range=(0.0, 360.0))
+            p = hist.astype(np.float64) / max(1.0, float(hist.sum()))
+            p_nz = p[p > 0]
+            dir_entropy = float(-(p_nz * np.log2(p_nz)).sum() / np.log2(12.0))
+        else:
+            dir_entropy = 0.0
+
+        ts_sec = f0 / max(1.0, meta.native_fps)
+        sample_stats.append(
+            {
+                "slot": idx + 1,
+                "frame_start": f0,
+                "frame_end": f1,
+                "time_sec": round(ts_sec, 2),
+                "mean_flow_px": round(float(mag.mean()), 2),
+                "p98_flow_px": round(float(np.percentile(mag, 98)), 2),
+                "direction_entropy": round(dir_entropy, 3),
+            }
+        )
+
+        pr = idx // cols
+        pc = idx % cols
+        tx = pad + pc * (tile_w + pad)
+        ty_raw = header_h + pad + pr * (pair_block_h + pad)
+        ty_flow = ty_raw + gutter_h + tile_h + 4
+
+        raw_tile = cv2.resize(im0, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+        flow_tile = cv2.resize(flow_rgb, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+
+        draw.rectangle([tx, ty_raw, tx + tile_w, ty_raw + gutter_h + tile_h], fill=BG_PANEL, outline=BORDER_HAIRLINE, width=1)
+        draw.text((tx + 6, ty_raw + 5), f"#{idx + 1} RAW F{f0:04d} ({ts_sec:.1f}s)", fill=ACCENT_AMBER, font=font_gutter)
+        canvas.paste(Image.fromarray(raw_tile), (tx, ty_raw + gutter_h))
+
+        draw.rectangle([tx, ty_flow, tx + tile_w, ty_flow + gutter_h + tile_h], fill=BG_PANEL, outline=BORDER_HAIRLINE, width=1)
+        draw.text(
+            (tx + 6, ty_flow + 5),
+            f"FLOW F{f0}->{f1} | {float(mag.mean()):.1f}px H={dir_entropy:.2f}",
+            fill=ACCENT_CYAN,
+            font=font_gutter,
+        )
+        canvas.paste(Image.fromarray(flow_tile), (tx, ty_flow + gutter_h))
+
+    sheet_path = out_dir / "flow_summary.png"
+    canvas.save(sheet_path, format="PNG", optimize=True)
+    return {
+        "video": str(Path(video_path).resolve()),
+        "width": full_w,
+        "height": full_h,
+        "native_fps": round(meta.native_fps, 3),
+        "frame_count": total,
+        "sheet_png": str(sheet_path),
+        "samples": sample_stats,
+    }

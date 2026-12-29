@@ -43,8 +43,10 @@ class SignalSeries:
     changed_tile_frac: np.ndarray  # fraction of tiles with strong diff at t
 
     mean_flow: np.ndarray  # mean dense DIS flow magnitude at analysis scale
-    cam_vx: np.ndarray  # global camera dx (px/nominal-frame at analysis scale)
-    cam_vy: np.ndarray  # global camera dy
+    cam_vx: np.ndarray  # global camera dx (time-normalized px/nominal-frame at analysis scale)
+    cam_vy: np.ndarray  # global camera dy (time-normalized)
+    cam_dx_raw: np.ndarray  # raw per-frame camera dx (px at analysis scale, for exact frame warping)
+    cam_dy_raw: np.ndarray  # raw per-frame camera dy (px at analysis scale)
     cam_speed: np.ndarray  # hypot(cam_vx, cam_vy)
     cam_rot_deg: np.ndarray  # global camera rotation per frame (deg)
     cam_scale: np.ndarray  # global camera scale factor per frame
@@ -82,8 +84,24 @@ def _create_dis(preset: str) -> cv2.DISOpticalFlow:
     return dis
 
 
+def aba_u8(prev2: np.ndarray, prev1: np.ndarray, curr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact overflow-free uint8 A-B-A reversal energy and lag-2 skip diff.
+
+    Algebraically identical to (da*db < 0) ? max(0, min(|da|,|db|) - |dskip|) : 0
+    for all 256^3 8-bit triplets, avoiding int16 multiplication overflow at contrast >= 182.
+    """
+    abs_da = cv2.absdiff(prev1, prev2)
+    abs_db = cv2.absdiff(curr, prev1)
+    abs_dskip = cv2.absdiff(curr, prev2)
+    aba = cv2.subtract(cv2.min(abs_da, abs_db), abs_dskip)
+    return aba, abs_dskip
+
+
 def _pool_tiles(arr: np.ndarray, rows: int, cols: int) -> tuple[np.ndarray, np.ndarray]:
-    """Pool a 2D array into (rows, cols) mean and max tiles without pre-downscaling artifacts."""
+    """Pool a 2D array into (rows, cols) mean and max tiles without pre-downscaling artifacts.
+
+    Guarantees exact disjoint coverage of all border remainder pixels on any resolution.
+    """
     h, w = arr.shape
     th = max(1, h // rows)
     tw = max(1, w // cols)
@@ -93,31 +111,35 @@ def _pool_tiles(arr: np.ndarray, rows: int, cols: int) -> tuple[np.ndarray, np.n
         blocks = arr.reshape(rows, th, cols, tw)
         return blocks.mean(axis=(1, 3), dtype=np.float32), blocks.max(axis=(1, 3)).astype(np.float32)
 
-    # Exact coverage including remainder pixels via slices (fast for small R*C like 9x16)
-    y_edges = np.linspace(0, h, rows + 1, dtype=np.int32)
-    x_edges = np.linspace(0, w, cols + 1, dtype=np.int32)
-    means = np.empty((rows, cols), dtype=np.float32)
-    maxes = np.empty((rows, cols), dtype=np.float32)
-    # Fast vectorized interior + slice only if needed
-    blocks = arr[:h_use, :w_use].reshape(rows, th, cols, tw)
-    if h - h_use < rows and w - w_use < cols:
+    if h >= rows and w >= cols:
+        blocks = arr[:h_use, :w_use].reshape(rows, th, cols, tw)
         means = blocks.mean(axis=(1, 3), dtype=np.float32)
         maxes = blocks.max(axis=(1, 3)).astype(np.float32)
-        # Fold trailing remainder strip into last row/col so border defects aren't dropped
+        # Fold exact trailing remainder strips cleanly into the last row / last column
+        last_y0 = th * (rows - 1)
+        last_x0 = tw * (cols - 1)
         if h_use < h:
             for c in range(cols):
-                sub = arr[y_edges[rows - 1] :, x_edges[c] : x_edges[c + 1]]
+                x0 = c * tw
+                x1 = w if c == cols - 1 else (c + 1) * tw
+                sub = arr[last_y0:h, x0:x1]
                 if sub.size:
                     means[rows - 1, c] = float(sub.mean())
                     maxes[rows - 1, c] = float(sub.max())
         if w_use < w:
             for r in range(rows):
-                sub = arr[y_edges[r] : y_edges[r + 1], x_edges[cols - 1] :]
+                y0 = r * th
+                y1 = h if r == rows - 1 else (r + 1) * th
+                sub = arr[y0:y1, last_x0:w]
                 if sub.size:
                     means[r, cols - 1] = float(sub.mean())
                     maxes[r, cols - 1] = float(sub.max())
         return means, maxes
 
+    y_edges = np.linspace(0, h, rows + 1, dtype=np.int32)
+    x_edges = np.linspace(0, w, cols + 1, dtype=np.int32)
+    means = np.zeros((rows, cols), dtype=np.float32)
+    maxes = np.zeros((rows, cols), dtype=np.float32)
     for r in range(rows):
         y0, y1 = int(y_edges[r]), int(y_edges[r + 1])
         for c in range(cols):
@@ -126,9 +148,6 @@ def _pool_tiles(arr: np.ndarray, rows: int, cols: int) -> tuple[np.ndarray, np.n
             if sub.size:
                 means[r, c] = float(sub.mean())
                 maxes[r, c] = float(sub.max())
-            else:
-                means[r, c] = 0.0
-                maxes[r, c] = 0.0
     return means, maxes
 
 
@@ -522,19 +541,12 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
         if prev2 is not None and prev2_small is not None and prev_flow_f is not None:
             mid_idx = len(pts_ms_list) - 2
 
-            # Full-res signed diffs around middle frame prev1
-            da = prev1.y.astype(np.int16) - prev2.y.astype(np.int16)
-            db = curr.y.astype(np.int16) - prev1.y.astype(np.int16)
-            dskip = curr.y.astype(np.int16) - prev2.y.astype(np.int16)
-            abs_da = np.abs(da)
-            abs_db = np.abs(db)
-            abs_dskip = np.abs(dskip)
-            opp = (da * db) < 0
-            aba_full = np.where(opp, np.maximum(0, np.minimum(abs_da, abs_db) - abs_dskip), 0).astype(np.float32)
+            # Overflow-free exact uint8 full-res A-B-A reversal & lag-2 skip diff
+            aba_full_u8, abs_dskip_u8 = aba_u8(prev2.y, prev1.y, curr.y)
+            aba_raw_mean, aba_raw_max = _pool_tiles(aba_full_u8, rows, cols)
+            skip_tile_mean, _ = _pool_tiles(abs_dskip_u8, rows, cols)
 
-            aba_raw_mean, aba_raw_max = _pool_tiles(aba_full, rows, cols)
-            skip_tile_mean, _ = _pool_tiles(abs_dskip.astype(np.float32), rows, cols)
-
+            c_aba_u8: np.ndarray | None = None
             # Subsampled chroma A-B-A reversal (catches isoluminant hue flicker / Z-fighting)
             if (
                 config.enable_chroma
@@ -545,23 +557,15 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
                 and prev1.v is not None
                 and curr.v is not None
             ):
-                u_da = prev1.u.astype(np.int16) - prev2.u.astype(np.int16)
-                u_db = curr.u.astype(np.int16) - prev1.u.astype(np.int16)
-                u_sk = curr.u.astype(np.int16) - prev2.u.astype(np.int16)
-                u_aba = np.where((u_da * u_db) < 0, np.maximum(0, np.minimum(np.abs(u_da), np.abs(u_db)) - np.abs(u_sk)), 0).astype(np.float32)
-
-                v_da = prev1.v.astype(np.int16) - prev2.v.astype(np.int16)
-                v_db = curr.v.astype(np.int16) - prev1.v.astype(np.int16)
-                v_sk = curr.v.astype(np.int16) - prev2.v.astype(np.int16)
-                v_aba = np.where((v_da * v_db) < 0, np.maximum(0, np.minimum(np.abs(v_da), np.abs(v_db)) - np.abs(v_sk)), 0).astype(np.float32)
-
-                c_aba = np.maximum(u_aba, v_aba)
-                c_mean, c_max = _pool_tiles(c_aba, rows, cols)
+                u_aba_u8, u_sk_u8 = aba_u8(prev2.u, prev1.u, curr.u)
+                v_aba_u8, v_sk_u8 = aba_u8(prev2.v, prev1.v, curr.v)
+                c_aba_u8 = cv2.max(u_aba_u8, v_aba_u8)
+                c_mean, c_max = _pool_tiles(c_aba_u8, rows, cols)
                 aba_raw_mean = np.maximum(aba_raw_mean, 1.5 * c_mean)
                 aba_raw_max = np.maximum(aba_raw_max, 1.5 * c_max)
 
-                c_sk = np.maximum(np.abs(u_sk), np.abs(v_sk)).astype(np.float32)
-                c_sk_mean, _ = _pool_tiles(c_sk, rows, cols)
+                c_sk_u8 = cv2.max(u_sk_u8, v_sk_u8)
+                c_sk_mean, _ = _pool_tiles(c_sk_u8, rows, cols)
                 skip_tile_mean = np.maximum(skip_tile_mean, 1.5 * c_sk_mean)
 
             skip_diff_l[mid_idx] = float(skip_tile_mean.mean())
@@ -570,7 +574,6 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
             tile_aba_raw_max_l[mid_idx] = aba_raw_max
 
             # Motion-compensated A-B-A at analysis resolution (eliminates scrolling-stripe aliasing!)
-            # Warp prev2 onto prev1 using -prev_flow_f; warp curr onto prev1 using +flow_f
             map_prev_x = grid_x - prev_flow_f[..., 0]
             map_prev_y = grid_y - prev_flow_f[..., 1]
             map_next_x = grid_x + flow_f[..., 0]
@@ -579,15 +582,8 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
             w_prev2 = cv2.remap(prev2_small, map_prev_x, map_prev_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             w_curr = cv2.remap(curr_small, map_next_x, map_next_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-            mc_da = prev1_small.astype(np.float32) - w_prev2.astype(np.float32)
-            mc_db = w_curr.astype(np.float32) - prev1_small.astype(np.float32)
-            mc_skip = w_curr.astype(np.float32) - w_prev2.astype(np.float32)
-            mc_opp = (mc_da * mc_db) < 0
-            mc_aba = np.where(
-                mc_opp,
-                np.maximum(0.0, np.minimum(np.abs(mc_da), np.abs(mc_db)) - np.abs(mc_skip)),
-                0.0,
-            ).astype(np.float32)
+            mc_aba_u8, _ = aba_u8(w_prev2, prev1_small, w_curr)
+            mc_aba = mc_aba_u8.astype(np.float32)
             # Zero out thin border where remap clamped
             mc_aba[:4, :] = 0.0
             mc_aba[-4:, :] = 0.0
@@ -598,11 +594,13 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
             tile_aba_mc_mean_l[mid_idx] = mc_mean
             tile_aba_mc_p95_l[mid_idx] = mc_p95
 
-            # Consecutive-frame pixel-level A-B-A mask overlap:
-            # Real Z-fighting / flicker reverses the SAME pixels across consecutive frames,
-            # whereas sliding crisp text / moving sheen shifts its reversal mask every frame.
-            aba_small_raw = cv2.resize(aba_full, (aw, ah), interpolation=cv2.INTER_AREA)
-            curr_aba_active = ((mc_aba >= 10.0) | (aba_small_raw >= 12.0)).astype(np.float32)
+            # Consecutive-frame pixel-level A-B-A mask overlap (luma + chroma so isoluminant flicker passes!)
+            aba_small_raw = cv2.resize(aba_full_u8, (aw, ah), interpolation=cv2.INTER_AREA)
+            active_mask = (mc_aba >= 10.0) | (aba_small_raw >= 12.0)
+            if c_aba_u8 is not None:
+                c_small = cv2.resize(c_aba_u8, (aw, ah), interpolation=cv2.INTER_AREA)
+                active_mask |= (c_small >= 8.0)
+            curr_aba_active = active_mask.astype(np.float32)
             if prev_aba_active_small is not None:
                 # Warp previous reversal mask forward by prev_flow_f so flicker on moving surfaces still overlaps!
                 w_prev_aba = cv2.remap(
@@ -619,14 +617,16 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
                 tile_aba_pixel_overlap_l[mid_idx] = (ov_num / np.maximum(ov_den, 1e-4)).astype(np.float32)
             prev_aba_active_small = curr_aba_active
 
-        # Advance ring buffer
+        # Advance ring buffer (carry prev_res_flow across near-duplicate cadence frames so
+        # 15-in-30 / 24-in-30 duplicates do not inject bogus acceleration on every unique frame)
         prev2 = prev1
         prev2_small = prev1_small
         prev1 = curr
         prev1_small = curr_small
         prev1_hist = curr_hist
         prev_flow_f = flow_f
-        prev_res_flow = res_flow
+        if f_diff >= 0.85 or m_flow >= 0.18:
+            prev_res_flow = res_flow
 
     n = len(pts_ms_list)
     pts_ms = np.array(pts_ms_list, dtype=np.float64)
@@ -677,6 +677,8 @@ def extract_signals(video_path: str | Path, config: AuditConfig) -> SignalSeries
         mean_flow=np.array(mean_flow_l, dtype=np.float32),
         cam_vx=cam_vx_norm,
         cam_vy=cam_vy_norm,
+        cam_dx_raw=cam_vx,
+        cam_dy_raw=cam_vy,
         cam_speed=np.array(cam_speed_l, dtype=np.float32),
         cam_rot_deg=np.array(cam_rot_l, dtype=np.float32),
         cam_scale=np.array(cam_scale_l, dtype=np.float32),

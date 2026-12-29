@@ -32,6 +32,18 @@ With optional Vertex AI VLM critic pass on flagged windows:
 uv run motion-audit analyze path/to/video.mp4 --out reports/run1 --critic vertex
 ```
 
+Timeline HSV optical-flow contact sheet (reveals smooth kinetic layers and motion-only shapes/text across the whole video):
+
+```bash
+uv run motion-audit flow-summary path/to/video.mp4 --out reports/flow1 --samples 12 [--critic vertex]
+```
+
+Evaluate corpus diffs (churn + severity saturation) or score against an external labels file:
+
+```bash
+uv run motion-audit eval --reports reports/v3 --before reports/v2 [--labels ~/.local/share/motion-audit/labels.json]
+```
+
 Key options:
 
 - `--out DIR`: output directory for `report.json`, `report.md`, `report.html`, and `evidence/`
